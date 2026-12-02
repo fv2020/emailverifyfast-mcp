@@ -1,7 +1,7 @@
 import { base64urlDecode, decryptSecret, encryptSecret, randomToken, s256Challenge, sha256Hex, timingSafeEqual } from "./crypto";
 import type { Env } from "./env";
-import type { OAuthStore, ClientRecord, GrantRecord, TxnRecord } from "./oauth-store";
-import { consentPage, htmlResponse, infoPage } from "./pages";
+import type { OAuthStore, ClientRecord, GrantRecord, PendingAuth } from "./oauth-store";
+import { htmlResponse, infoPage } from "./pages";
 import { VERSION } from "./version";
 
 export const ACCESS_PREFIX = "evfmcp_at_";
@@ -11,12 +11,15 @@ const CLIENT_PREFIX = "evfmcp_cid_";
 const ACCESS_TTL_S = 60 * 60;
 const REFRESH_TTL_S = 30 * 24 * 60 * 60;
 const CODE_TTL_S = 5 * 60;
-const TXN_TTL_S = 10 * 60;
+/** Long enough to finish a password or Google login. The platform code itself expires in 120s. */
+const PENDING_TTL_S = 10 * 60;
 const SCOPE_VERIFY = "verify";
 const SCOPE_OFFLINE = "offline_access";
 
 const VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$/;
 const CHALLENGE_RE = /^[A-Za-z0-9_-]{43,128}$/;
+const CONNECT_CODE_RE = /^evfc_[A-Za-z0-9_-]{8,256}$/;
+const CONNECT_USER_AGENT = `EmailVerifyFast-MCP/${VERSION}`;
 
 type Store = DurableObjectStub<OAuthStore>;
 
@@ -134,6 +137,7 @@ export async function handleOAuthRoute(request: Request, env: Env): Promise<Resp
   }
   if (path === "/register") return register(request, env);
   if (path === "/authorize") return authorize(request, env);
+  if (path === "/oauth/evf-callback") return evfCallback(request, env);
   if (path === "/token") return token(request, env);
   if (path === "/revoke") return revoke(request, env);
   return null;
@@ -267,112 +271,298 @@ async function authorize(request: Request, env: Env): Promise<Response> {
   const origin = requestOrigin(request, env);
   const store = storeOf(env);
   const key = configured(env);
-  if (!store || !key) return htmlResponse(infoPage("Sign-in unavailable", "OAuth sign-in is not configured on this server yet."), 503);
-  if (request.method === "GET" || request.method === "HEAD") return authorizeGet(request, env, store, origin);
-  if (request.method === "POST") return authorizePost(request, env, store, key, origin);
+  if (!store || !key || !connectSettings(env)) {
+    return page(origin, env, "Sign-in unavailable", "OAuth sign-in is not configured on this server yet.", 503);
+  }
+  if (request.method === "GET" || request.method === "HEAD") {
+    return beginAuthorize(new URL(request.url).searchParams, env, store, origin);
+  }
+  if (request.method === "POST") {
+    const form = await readForm(request);
+    if (form instanceof Response) return page(origin, env, "Sign-in stopped", "The sign-in request could not be read.", 400);
+    if (form.has("api_key")) {
+      return page(
+        origin,
+        env,
+        "Sign-in stopped",
+        "This server does not accept an API key here. Start the connection again from your app and sign in with EmailVerifyFast.",
+        400,
+      );
+    }
+    return beginAuthorize(form, env, store, origin);
+  }
   return oauthJson(405, "invalid_request", "Use GET or POST.");
 }
 
-async function authorizeGet(request: Request, env: Env, store: Store, origin: string): Promise<Response> {
-  const url = new URL(request.url);
-  const clientId = url.searchParams.get("client_id")?.trim() || "";
-  const redirect = url.searchParams.get("redirect_uri");
-  const state = boundedState(url.searchParams.get("state"));
+async function beginAuthorize(params: URLSearchParams, env: Env, store: Store, origin: string): Promise<Response> {
+  const settings = connectSettings(env);
+  if (!settings) return page(origin, env, "Sign-in unavailable", "OAuth sign-in is not configured on this server yet.", 503);
+  const clientId = params.get("client_id")?.trim() || "";
+  const redirect = params.get("redirect_uri");
+  const state = boundedState(params.get("state"));
   const client = clientId ? await resolveClient(clientId, store) : { ok: false as const, error: "Missing client_id." };
   const redirectOk = client.ok && redirect ? redirectMatches(client.redirects, redirect) : false;
   const iss = origin;
 
   const bounce = (error: string, description: string) =>
-    redirect && redirectOk ? redirectError(redirect, iss, error, description, state) : htmlResponse(infoPage("Sign-in stopped", description, privacyUrl(origin, env)), 400);
+    redirect && redirectOk ? redirectError(redirect, iss, error, description, state === false ? null : state) : page(origin, env, "Sign-in stopped", description, 400);
 
-  if (!client.ok) return htmlResponse(infoPage("Sign-in stopped", client.error, privacyUrl(origin, env)), 400);
+  if (!client.ok) return page(origin, env, "Sign-in stopped", client.error, 400);
   if (!redirect || !redirectOk) {
-    return htmlResponse(infoPage("Sign-in stopped", "The redirect URI is not registered for this client.", privacyUrl(origin, env)), 400);
+    return page(origin, env, "Sign-in stopped", "The redirect URI is not registered for this client.", 400);
   }
-  if (url.searchParams.get("response_type") !== "code") return bounce("unsupported_response_type", "response_type must be code.");
-  const method = url.searchParams.get("code_challenge_method") || "";
-  const challenge = url.searchParams.get("code_challenge") || "";
+  if (params.get("response_type") !== "code") return bounce("unsupported_response_type", "response_type must be code.");
+  const method = params.get("code_challenge_method") || "";
+  const challenge = params.get("code_challenge") || "";
   if (method !== "S256" || !CHALLENGE_RE.test(challenge)) {
     return bounce("invalid_request", "PKCE S256 code_challenge is required.");
   }
   if (state === false) return bounce("invalid_request", "state is too long.");
-  const resourceParam = url.searchParams.get("resource");
+  const resourceParam = params.get("resource");
   const resource = canonicalResource(origin);
   if (resourceParam && resourceParam.replace(/\/$/, "") !== resource.replace(/\/$/, "")) {
     return bounce("invalid_target", "resource must be this server's MCP URL.");
   }
-  const scope = selectScope(url.searchParams.get("scope"));
-  const txnId = randomToken("", 32);
-  const csrf = randomToken("", 32);
-  const host = new URL(redirect).hostname;
-  const txn: TxnRecord = {
+  const connectRedirectUri = new URL("/oauth/evf-callback", origin).href;
+  const connectState = randomToken("", 32);
+  const pending: PendingAuth = {
     clientId: client.clientId,
-    clientName: client.name,
     redirectUri: redirect,
-    redirectHost: host,
-    loopback: isLoopbackHost(host),
     codeChallenge: challenge,
-    scope,
+    scope: selectScope(params.get("scope")),
     resource,
     state: state || null,
-    csrf,
-    attempts: 0,
-    cimd: client.cimd,
+    connectRedirectUri,
   };
-  await store.saveTxn(txnId, txn, Date.now() + TXN_TTL_S * 1000);
-  const page = consentPage({
-    txn: txnId,
-    csrf,
-    clientName: client.name,
-    redirectHost: host,
-    loopback: txn.loopback,
-    cimd: client.cimd,
-    privacyUrl: privacyUrl(origin, env),
-  });
-  return htmlResponse(page, 200, { "set-cookie": txnCookie(txnId, origin.startsWith("https:")) });
+  await store.savePending(connectState, pending, Date.now() + PENDING_TTL_S * 1000);
+  const target = new URL("/connect/mcp", settings.base);
+  target.searchParams.set("redirect_uri", connectRedirectUri);
+  target.searchParams.set("state", connectState);
+  return redirectBrowser(target.href);
 }
 
-async function authorizePost(request: Request, env: Env, store: Store, encKey: string, origin: string): Promise<Response> {
-  if (!(await allow(store, request, "authorize", 40))) {
-    return htmlResponse(infoPage("Too many attempts", "Wait a few minutes and start the connection again.", privacyUrl(origin, env)), 429);
+async function evfCallback(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") return oauthJson(405, "invalid_request", "Use GET.");
+  const response = await evfCallbackResult(request, env);
+  if (request.method !== "HEAD") return response;
+  return new Response(null, { status: response.status, headers: response.headers });
+}
+
+async function evfCallbackResult(request: Request, env: Env): Promise<Response> {
+  const origin = requestOrigin(request, env);
+  const url = new URL(request.url);
+  const store = storeOf(env);
+  const encKey = configured(env);
+  const settings = connectSettings(env);
+  if (!store || !encKey || !settings) {
+    return page(origin, env, "Sign-in unavailable", "OAuth sign-in is not configured on this server yet.", 503);
   }
-  const form = await readForm(request);
-  if (form instanceof Response) return htmlResponse(infoPage("Sign-in stopped", "The form could not be read."), 400);
-  const txnId = form.get("txn")?.trim() || "";
-  const csrf = form.get("csrf")?.trim() || "";
-  const cookie = readCookie(request.headers.get("cookie"), "evf_oauth_txn");
-  const txn = txnId ? await store.readTxn(txnId) : null;
-  if (!txn || !cookie || !timingSafeEqual(cookie, txnId) || !timingSafeEqual(txn.csrf, csrf)) {
-    return htmlResponse(infoPage("Sign-in expired", "Start the connection again from your app.", privacyUrl(origin, env)), 400);
+  const connectState = url.searchParams.get("state");
+  if (!connectState || !/^[\u0020-\u007e]{1,512}$/.test(connectState)) {
+    return page(origin, env, "Sign-in stopped", "That sign-in link is not valid. Start the connection again from your app.", 400);
   }
-  const iss = origin;
-  if (form.get("action") === "deny") {
-    await store.burnTxn(txnId);
-    return redirectError(txn.redirectUri, iss, "access_denied", "The account holder cancelled sign-in.", txn.state);
+  if (!(await allow(store, request, "evf-callback", 60))) {
+    return page(origin, env, "Too many attempts", "Wait a few minutes and start the connection again.", 429);
   }
-  const apiKey = form.get("api_key")?.trim() || "";
-  if (!apiKey) return redisplay(env, origin, txnId, txn, "Enter your EmailVerifyFast API key.");
-  const checked = await validateApiKey(env, apiKey);
-  if (!checked.ok) {
-    const again = await store.noteFailure(txnId, 5);
-    if (!again) return htmlResponse(infoPage("Sign-in stopped", "Too many attempts. Start again from your app.", privacyUrl(origin, env)), 400);
-    return redisplay(env, origin, txnId, txn, checked.message);
+  const pending = await store.consumePending(connectState);
+  if (!pending) {
+    return page(origin, env, "Sign-in expired", "Start the connection again from your app.", 400);
   }
+  const errorParam = url.searchParams.get("error");
+  if (errorParam) {
+    if (errorParam === "access_denied") {
+      return redirectError(pending.redirectUri, origin, "access_denied", "The account holder cancelled sign-in.", pending.state);
+    }
+    return page(origin, env, "Sign-in stopped", "EmailVerifyFast did not complete sign-in. Start the connection again from your app.", 400);
+  }
+  const code = url.searchParams.get("code")?.trim() || "";
+  if (!CONNECT_CODE_RE.test(code)) {
+    return page(origin, env, "Sign-in stopped", "That sign-in link is not valid. Start the connection again from your app.", 400);
+  }
+  const exchanged = await exchangeConnectCode(settings, code, pending.connectRedirectUri);
+  if (!exchanged.ok) return connectFailurePage(origin, env, exchanged.failure);
+  return issueAuthorizationCode(store, encKey, pending, exchanged.apiKey, origin, env);
+}
+
+type ConnectFailure =
+  | "key_limit"
+  | "invalid_grant"
+  | "unauthorized"
+  | "not_configured"
+  | "malformed"
+  | "rate_limited"
+  | "unreachable"
+  | "bad_key";
+
+type ConnectSettings = { base: string; secret: string };
+
+function page(origin: string, env: Env, title: string, message: string, status: number): Response {
+  return htmlResponse(infoPage(title, message, privacyUrl(origin, env)), status);
+}
+
+function connectSettings(env: Env): ConnectSettings | null {
+  const secret = env.MCP_CONNECT_SECRET?.trim() || "";
+  const base = normalizeConnectBase(env.EVF_CONNECT_BASE);
+  if (!secret || !base) return null;
+  return { base, secret };
+}
+
+function normalizeConnectBase(raw: string | undefined): string | null {
+  const value = (raw?.trim() || "https://emailverifyfast.com").replace(/\/$/, "");
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.username || url.password || url.search || url.hash) return null;
+  if (url.pathname !== "/" && url.pathname !== "") return null;
+  if (url.protocol === "https:") return value;
+  if (url.protocol === "http:" && isLoopbackHost(url.hostname)) return value;
+  return null;
+}
+
+function connectFailurePage(origin: string, env: Env, failure: ConnectFailure): Response {
+  if (failure === "key_limit") {
+    return page(
+      origin,
+      env,
+      "Too many API keys",
+      "This workspace already has 10 active API keys. Remove an old API key in API access and try again. Open https://emailverifyfast.com/api-access, delete a key you no longer use, then start the connection again from your app.",
+      409,
+    );
+  }
+  if (failure === "invalid_grant") {
+    return page(origin, env, "Sign-in expired", "That sign-in expired or was already used. Start the connection again from your app.", 400);
+  }
+  if (failure === "unauthorized") {
+    return page(origin, env, "Sign-in unavailable", "OAuth sign-in is not configured on this server yet.", 503);
+  }
+  if (failure === "not_configured") {
+    return page(origin, env, "Sign-in unavailable", "EmailVerifyFast sign-in is temporarily unavailable. Try again in a few minutes.", 503);
+  }
+  if (failure === "malformed") {
+    return page(origin, env, "Sign-in stopped", "EmailVerifyFast could not complete sign-in. Start the connection again from your app.", 400);
+  }
+  if (failure === "rate_limited") {
+    return page(origin, env, "Too many attempts", "Too many sign-in attempts. Wait a few minutes and start the connection again.", 429);
+  }
+  if (failure === "bad_key") {
+    return page(origin, env, "Sign-in stopped", "EmailVerifyFast did not grant verification access. Start the connection again from your app.", 400);
+  }
+  return page(origin, env, "Sign-in unavailable", "EmailVerifyFast could not be reached. Try again.", 502);
+}
+
+async function exchangeConnectCode(
+  settings: ConnectSettings,
+  code: string,
+  redirectUri: string,
+): Promise<{ ok: true; apiKey: string } | { ok: false; failure: ConnectFailure }> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const res = await fetch(`${settings.base}/api/connect/mcp/exchange`, {
+      method: "POST",
+      redirect: "manual",
+      signal: ctrl.signal,
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json",
+        "user-agent": CONNECT_USER_AGENT,
+        "x-connect-secret": settings.secret,
+      },
+      body: JSON.stringify({ code, redirect_uri: redirectUri }),
+    });
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel();
+      console.error(JSON.stringify({ event: "evf_connect_exchange", status: res.status, error: "redirect" }));
+      return { ok: false, failure: "unreachable" };
+    }
+    const textBody = await res.text();
+    if (textBody.length > 32768) {
+      console.error(JSON.stringify({ event: "evf_connect_exchange", status: res.status, error: "oversize" }));
+      return { ok: false, failure: "malformed" };
+    }
+    const parsed = parseJsonObject(textBody);
+    const errorCode = connectErrorCode(parsed?.error);
+    if (!res.ok) {
+      const failure = failureForStatus(res.status, errorCode);
+      const log = JSON.stringify({ event: "evf_connect_exchange", status: res.status, error: errorCode || undefined });
+      if (failure === "invalid_grant" || failure === "key_limit" || failure === "rate_limited") console.log(log);
+      else console.error(log);
+      return { ok: false, failure };
+    }
+    const apiKey = typeof parsed?.api_key === "string" ? parsed.api_key : "";
+    const scope = typeof parsed?.scope === "string" ? parsed.scope : "";
+    if (!acceptableApiKey(apiKey) || !scope.split(/\s+/).includes(SCOPE_VERIFY)) {
+      console.error(JSON.stringify({ event: "evf_connect_exchange", status: res.status, error: "bad_key" }));
+      return { ok: false, failure: "bad_key" };
+    }
+    return { ok: true, apiKey };
+  } catch {
+    console.error(JSON.stringify({ event: "evf_connect_exchange", status: 0, error: "unreachable" }));
+    return { ok: false, failure: "unreachable" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function failureForStatus(status: number, errorCode: string): ConnectFailure {
+  if (status === 409 || errorCode === "key_limit") return "key_limit";
+  if (status === 401 || errorCode === "unauthorized") return "unauthorized";
+  if (status === 503 || errorCode === "not_configured") return "not_configured";
+  if (status === 422 || errorCode === "malformed") return "malformed";
+  if (status === 429) return "rate_limited";
+  if (status === 400 || errorCode === "invalid_grant") return "invalid_grant";
+  return "unreachable";
+}
+
+function connectErrorCode(value: unknown): string {
+  if (typeof value !== "string" || !/^[a-z0-9_-]{1,64}$/i.test(value)) return "";
+  return value;
+}
+
+function parseJsonObject(text: string): Record<string, unknown> | null {
+  if (!text) return null;
+  try {
+    const value: unknown = JSON.parse(text);
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    return value as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function acceptableApiKey(key: string): boolean {
+  if (key.length < 8 || key.length > 500) return false;
+  if (/[\u0000-\u001f\u007f]/.test(key)) return false;
+  if (key.startsWith(ACCESS_PREFIX) || key.startsWith(REFRESH_PREFIX) || key.startsWith(CODE_PREFIX)) return false;
+  return true;
+}
+
+async function issueAuthorizationCode(
+  store: Store,
+  encKey: string,
+  pending: PendingAuth,
+  apiKey: string,
+  origin: string,
+  env: Env,
+): Promise<Response> {
   const grantId = randomToken("g_", 16);
   let packed: string;
   try {
     packed = await encryptSecret(encKey, apiKey, grantId);
   } catch {
-    return htmlResponse(infoPage("Sign-in unavailable", "OAuth sign-in is not configured on this server yet."), 503);
+    return page(origin, env, "Sign-in unavailable", "OAuth sign-in is not configured on this server yet.", 503);
   }
   const code = randomToken(CODE_PREFIX, 32);
   const codeHash = await sha256Hex(code);
   const now = Date.now();
   const grant: GrantRecord = {
     id: grantId,
-    clientId: txn.clientId,
-    resource: txn.resource,
-    scope: txn.scope,
+    clientId: pending.clientId,
+    resource: pending.resource,
+    scope: pending.scope,
     encKey: packed,
     userId: "evf_" + (await sha256Hex(apiKey)).slice(0, 32),
     createdAt: now,
@@ -380,41 +570,21 @@ async function authorizePost(request: Request, env: Env, store: Store, encKey: s
     accessHashes: [],
     refreshHashes: [],
   };
-  const issued = await store.issueCode({
-    txnId,
-    csrf,
+  await store.issueGrant({
     grant,
     codeHash,
     code: {
       grantId,
-      clientId: txn.clientId,
-      redirectUri: txn.redirectUri,
-      codeChallenge: txn.codeChallenge,
-      resource: txn.resource,
-      scope: txn.scope,
+      clientId: pending.clientId,
+      redirectUri: pending.redirectUri,
+      codeChallenge: pending.codeChallenge,
+      resource: pending.resource,
+      scope: pending.scope,
     },
     codeExp: now + CODE_TTL_S * 1000,
     grantExp: now + REFRESH_TTL_S * 1000,
   });
-  if (!issued.ok) return htmlResponse(infoPage("Sign-in expired", "Start the connection again from your app.", privacyUrl(origin, env)), 400);
-  return redirectOk(txn.redirectUri, iss, code, txn.state);
-}
-
-function redisplay(env: Env, origin: string, txnId: string, txn: TxnRecord, error: string): Response {
-  return htmlResponse(
-    consentPage({
-      txn: txnId,
-      csrf: txn.csrf,
-      clientName: txn.clientName,
-      redirectHost: txn.redirectHost,
-      loopback: txn.loopback,
-      cimd: txn.cimd,
-      privacyUrl: privacyUrl(origin, env),
-      error,
-    }),
-    400,
-    { "set-cookie": txnCookie(txnId, origin.startsWith("https:")) },
-  );
+  return redirectOk(pending.redirectUri, origin, code, pending.state);
 }
 
 async function token(request: Request, env: Env): Promise<Response> {
@@ -544,7 +714,7 @@ export function authChallenge(origin: string, status: 401 | 403 | 503): Response
   if (status === 403) return insufficientScope(origin);
   return unauthorized(
     origin,
-    "Authentication required for this tool. Sign in with OAuth, or connect with an EmailVerifyFast API key using Authorization: Bearer YOUR_KEY, the X-API-Key header, or ?key=YOUR_KEY. Create a key at https://emailverifyfast.com/api-access",
+    "Authentication required for this tool. Sign in with EmailVerifyFast, or connect with an API key using Authorization: Bearer YOUR_KEY, the X-API-Key header, or ?key=YOUR_KEY. Create a key at https://emailverifyfast.com/api-access",
   );
 }
 
@@ -778,20 +948,16 @@ function redirectOk(redirectUri: string, iss: string, code: string, state: strin
   return new Response(null, { status: 302, headers: { location: url.toString(), "cache-control": "no-store" } });
 }
 
-function txnCookie(id: string, secure: boolean): string {
-  const parts = [`evf_oauth_txn=${id}`, "HttpOnly", "SameSite=Lax", "Path=/authorize", "Max-Age=600"];
-  if (secure) parts.push("Secure");
-  return parts.join("; ");
-}
-
-function readCookie(header: string | null, name: string): string | null {
-  if (!header) return null;
-  for (const part of header.split(";")) {
-    const eq = part.trim().indexOf("=");
-    if (eq < 0) continue;
-    if (part.trim().slice(0, eq) === name) return part.trim().slice(eq + 1);
-  }
-  return null;
+function redirectBrowser(location: string): Response {
+  return new Response(null, {
+    status: 302,
+    headers: {
+      location,
+      "cache-control": "no-store",
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+    },
+  });
 }
 
 function basicAuth(request: Request): { id: string; secret: string } | null {
@@ -840,36 +1006,6 @@ async function allow(store: Store, request: Request, bucket: string, limit: numb
   const ip = request.headers.get("cf-connecting-ip") || "local";
   const hash = (await sha256Hex(`${bucket}:${ip}`)).slice(0, 32);
   return store.rateLimit(hash, limit, 10 * 60 * 1000);
-}
-
-async function validateApiKey(env: Env, key: string): Promise<{ ok: true } | { ok: false; message: string }> {
-  if (key.length < 8 || key.length > 500 || /[\r\n]/.test(key) || key.startsWith(ACCESS_PREFIX)) {
-    return { ok: false, message: "That API key does not look valid." };
-  }
-  const base = (env.EVF_API_BASE || "https://emailverifyfast.com").replace(/\/$/, "");
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 8000);
-  try {
-    const res = await fetch(`${base}/api/lists`, {
-      method: "GET",
-      headers: {
-        authorization: `Bearer ${key}`,
-        accept: "application/json",
-        "user-agent": `emailverifyfast-mcp/${VERSION}`,
-      },
-      signal: ctrl.signal,
-    });
-    await res.body?.cancel();
-    if (res.ok) return { ok: true };
-    if (res.status === 401 || res.status === 403) {
-      return { ok: false, message: "EmailVerifyFast rejected that API key. Check it under API access on emailverifyfast.com." };
-    }
-    return { ok: false, message: "EmailVerifyFast could not confirm that key. Try again." };
-  } catch {
-    return { ok: false, message: "EmailVerifyFast could not confirm that key. Try again." };
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 function cacheExp(res: Response): number {

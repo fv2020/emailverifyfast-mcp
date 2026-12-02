@@ -34,14 +34,6 @@ function shell(title: string, inner: string): string {
   .muted, .fine { color: var(--muted); }
   .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:22px; margin-top:18px; }
   ul { margin: 8px 0 0; padding-left: 18px; }
-  label { display:block; font-family: ui-sans-serif, system-ui, sans-serif; font-weight:650; margin-bottom:6px; }
-  input[type=password] { width:100%; font:15px/1.4 ui-sans-serif, system-ui, sans-serif; padding:12px 12px; border-radius:10px; border:1px solid var(--line); background:#fff; }
-  input:focus { outline: 2px solid var(--teal); border-color: transparent; }
-  .row { display:flex; gap:10px; margin-top:16px; }
-  button { font: 15px/1 ui-sans-serif, system-ui, sans-serif; border-radius:10px; padding:12px 16px; cursor:pointer; }
-  button.primary { background:var(--teal); color:#fff; border:0; }
-  button.primary:hover { background:var(--teal-d); }
-  button.ghost { background:#fff; color:var(--ink); border:1px solid var(--line); }
   a { color: var(--teal-d); }
   .banner { border-radius:10px; padding:10px 12px; margin:0 0 14px; font-family: ui-sans-serif, system-ui, sans-serif; }
   .err { background:var(--err-bg); color:var(--err); }
@@ -51,49 +43,6 @@ function shell(title: string, inner: string): string {
 <div class="mark"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#0c6b62"/><path d="M8 16.5 13 21.5 24 10.5" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg> EmailVerifyFast</div>
 ${inner}
 </main></body></html>`;
-}
-
-export function consentPage(opts: {
-  txn: string;
-  csrf: string;
-  clientName: string;
-  redirectHost: string;
-  loopback: boolean;
-  cimd: boolean;
-  privacyUrl: string;
-  error?: string;
-}): string {
-  const err = opts.error ? `<div class="banner err" role="alert">${escapeHtml(opts.error)}</div>` : "";
-  const warn = opts.loopback
-    ? `<div class="banner warn">This app receives the sign-in result on your own computer (${escapeHtml(opts.redirectHost)}). Continue only if you started this connection.</div>`
-    : "";
-  return shell(
-    "Sign in to EmailVerifyFast",
-    `<h1>Sign in to EmailVerifyFast</h1>
-<p><strong class="host">${escapeHtml(opts.redirectHost)}</strong> is asking to use your EmailVerifyFast account.${opts.cimd ? " Its identity is a published client document." : ""} It calls itself “${escapeHtml(opts.clientName)}”.</p>
-<div class="card">
-${err}${warn}
-<p style="margin-top:0"><strong>What access is granted</strong></p>
-<ul>
-<li>Check whether email addresses are deliverable (syntax, domain, and mailbox).</li>
-<li>Read verification results and recent usage for your account.</li>
-<li>Spend verification credits already on your account.</li>
-<li>No email is sent to the addresses you check.</li>
-</ul>
-<form method="post" action="/authorize" autocomplete="off">
-<input type="hidden" name="txn" value="${escapeHtml(opts.txn)}">
-<input type="hidden" name="csrf" value="${escapeHtml(opts.csrf)}">
-<p><label for="api_key">EmailVerifyFast API key</label>
-<input id="api_key" name="api_key" type="password" autocomplete="off" spellcheck="false" maxlength="500">
-<span class="fine">Find or create a key under <a href="https://emailverifyfast.com/api-access">API access</a>. The key is checked against EmailVerifyFast, then stored encrypted on this server so the app can verify mail for you. It is not shown to the app.</span></p>
-<div class="row">
-<button class="primary" type="submit" name="action" value="allow">Connect</button>
-<button class="ghost" type="submit" name="action" value="deny" formnovalidate>Cancel</button>
-</div>
-</form>
-</div>
-<p class="fine">The sign-in result is sent only to <strong class="host">${escapeHtml(opts.redirectHost)}</strong>. <a href="${escapeHtml(opts.privacyUrl)}">Privacy notice</a></p>`,
-  );
 }
 
 export function infoPage(title: string, message: string, privacyUrl?: string): string {
@@ -108,7 +57,7 @@ export function landingPage(): string {
 <p>Verify email addresses from Claude, ChatGPT, Cursor and other AI assistants. Checks do not send email.</p>
 <p><strong>Server URL:</strong> <code>https://mcp.emailverifyfast.com/mcp</code></p>
 <h2>Sign in (Claude, ChatGPT)</h2>
-<p>Paste the server URL and connect. The sign-in page asks for your EmailVerifyFast API key (<a href="https://emailverifyfast.com/api-access">API access</a>). OAuth discovery is at <code>/.well-known/oauth-protected-resource</code>.</p>
+<p>Paste the server URL and connect. You sign in with your EmailVerifyFast account (email and password, or Google). A workspace owner approves access. No API key is pasted into the assistant. OAuth discovery is at <code>/.well-known/oauth-protected-resource</code>.</p>
 <h2>API key (Cursor and other clients)</h2>
 <p>Send <code>Authorization: Bearer YOUR_KEY</code>, <code>X-API-Key</code>, or, if the app only accepts a URL, <code>https://mcp.emailverifyfast.com/mcp?key=YOUR_KEY</code>. Keep that URL private.</p>
 <p>Tools: <code>verify_email</code>, <code>verify_list</code> (up to 500 addresses), <code>get_results</code>, <code>check_credits</code>.</p>
@@ -135,7 +84,7 @@ export function privacyPage(opts: { supportEmail: string | null }): string {
 <p>The server lets an AI assistant verify email addresses with your EmailVerifyFast account. A check looks at syntax, the domain, and the recipient mail server. <strong>It does not send email</strong> to the addresses you submit.</p>
 <h2>Data the server stores</h2>
 <ul>
-<li><strong>API key.</strong> If you paste a key on the sign-in page, the server checks it with EmailVerifyFast and stores it encrypted (AES-256-GCM). The encryption key is a Worker secret. The API key is not written to logs. Workers Logs are off on this service so request headers are not retained by the platform logger.</li>
+<li><strong>API key.</strong> When a workspace owner approves a connection, EmailVerifyFast creates an API key for that workspace and this server stores it encrypted (AES-256-GCM). You sign in on emailverifyfast.com (email and password, or Google). The key is not pasted into the assistant, not shown to the assistant, and not written to logs. The encryption key is a Worker secret. Workers Logs are off on this service so request headers are not retained by the platform logger.</li>
 <li><strong>OAuth records.</strong> Dynamic client registrations (name and redirect URLs), and SHA-256 hashes of authorization codes, access tokens, and refresh tokens. Raw tokens are not stored.</li>
 <li><strong>Email addresses you ask to verify are not stored here.</strong> They are forwarded to the EmailVerifyFast API, which runs the check. That API may contact the recipient’s mail server. Results are returned to the AI app you connected.</li>
 </ul>

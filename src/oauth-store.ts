@@ -8,7 +8,8 @@ import type { Env } from "./env";
  * consistent, so two exchanges of the same code can both succeed. This object
  * does those writes synchronously inside transactionSync.
  * The API key is stored only as AES-GCM ciphertext (encKey). Tokens are stored
- * only as SHA-256 hashes.
+ * only as SHA-256 hashes. A pending sign-in (the browser redirect to
+ * EmailVerifyFast) is single-use and short-lived.
  */
 
 export type GrantRecord = {
@@ -24,19 +25,17 @@ export type GrantRecord = {
   refreshHashes: string[];
 };
 
-export type TxnRecord = {
+/** OAuth request waiting for the EmailVerifyFast sign-in redirect to return. */
+export type PendingAuth = {
   clientId: string;
-  clientName: string;
   redirectUri: string;
-  redirectHost: string;
-  loopback: boolean;
   codeChallenge: string;
   scope: string;
   resource: string;
+  /** State the MCP client sent to /authorize. Returned to that client. */
   state: string | null;
-  csrf: string;
-  attempts: number;
-  cimd: boolean;
+  /** Exact redirect_uri sent to EmailVerifyFast. Sent again on code exchange. */
+  connectRedirectUri: string;
 };
 
 export type ClientRecord = {
@@ -107,37 +106,23 @@ export class OAuthStore extends DurableObject<Env> {
     return this.#read(`cimd:${urlHash}`);
   }
 
-  async saveTxn(id: string, record: TxnRecord, exp: number): Promise<void> {
-    this.#write(`txn:${id}`, record, exp);
+  async savePending(state: string, record: PendingAuth, exp: number): Promise<void> {
+    this.#write(`pend:${state}`, record, exp);
   }
 
-  async readTxn(id: string): Promise<TxnRecord | null> {
-    return this.#read(`txn:${id}`) as TxnRecord | null;
-  }
-
-  async burnTxn(id: string): Promise<void> {
-    this.#del(`txn:${id}`);
-  }
-
-  /** Returns false when this transaction has been tried too many times. */
-  async noteFailure(id: string, limit: number): Promise<boolean> {
+  /** Read and delete the pending sign-in. A second call returns null. */
+  async consumePending(state: string): Promise<PendingAuth | null> {
     return this.ctx.storage.transactionSync(() => {
-      const txn = this.#read(`txn:${id}`) as TxnRecord | null;
-      if (!txn) return false;
-      txn.attempts += 1;
-      if (txn.attempts >= limit) {
-        this.#del(`txn:${id}`);
-        return false;
-      }
-      const row = this.#row(`txn:${id}`);
-      this.#write(`txn:${id}`, txn, row?.exp ?? null);
-      return true;
+      const pending = this.#read(`pend:${state}`) as PendingAuth | null;
+      if (!pending) return null;
+      this.#del(`pend:${state}`);
+      return pending;
     });
   }
 
   /**
    * Allow at most `limit` hits per window. Returns true when the call is allowed.
-   * Used to slow API-key guessing on the consent form.
+   * Slows abusive registration, token, and connect-callback traffic.
    */
   async rateLimit(key: string, limit: number, windowMs: number): Promise<boolean> {
     return this.ctx.storage.transactionSync(() => {
@@ -156,26 +141,16 @@ export class OAuthStore extends DurableObject<Env> {
     });
   }
 
-  async issueCode(input: {
-    txnId: string;
-    csrf: string;
+  async issueGrant(input: {
     grant: GrantRecord;
     codeHash: string;
     code: CodeRecord;
     codeExp: number;
     grantExp: number;
-  }): Promise<{ ok: true } | { ok: false; error: "expired" | "csrf" }> {
-    return this.ctx.storage.transactionSync(() => {
-      const txn = this.#read(`txn:${input.txnId}`) as TxnRecord | null;
-      if (!txn) return { ok: false as const, error: "expired" as const };
-      if (!timingSafeEqual(txn.csrf, input.csrf)) return { ok: false as const, error: "csrf" as const };
-      if (txn.clientId !== input.grant.clientId || txn.resource !== input.grant.resource) {
-        return { ok: false as const, error: "expired" as const };
-      }
-      this.#del(`txn:${input.txnId}`);
+  }): Promise<void> {
+    this.ctx.storage.transactionSync(() => {
       this.#write(`grant:${input.grant.id}`, input.grant, input.grantExp);
       this.#write(`ac:${input.codeHash}`, input.code, input.codeExp);
-      return { ok: true as const };
     });
   }
 

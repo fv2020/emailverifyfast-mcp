@@ -7,7 +7,7 @@ Hosted remote MCP server (Streamable HTTP) that lets AI assistants verify email 
 - **Landing page:** https://mcp.emailverifyfast.com/ · **Health:** `/health`
 - **Cloudflare Worker:** `emailverifyfast-mcp` (`createMcpHandler` from `agents` + `@modelcontextprotocol/server`). API-key calls are stateless. OAuth state is one Durable Object.
 
-It is a thin proxy in front of the existing public EVF API (`https://emailverifyfast.com/api/...`). API-key calls still store nothing. OAuth sign-in stores only an encrypted copy of the caller's API key and hashes of tokens (see Auth).
+It is a thin proxy in front of the existing public EVF API (`https://emailverifyfast.com/api/...`). API-key calls still store nothing. OAuth sign-in stores only an encrypted copy of an API key that EmailVerifyFast issues for the workspace, plus hashes of tokens (see Auth).
 
 ## Tools
 
@@ -34,13 +34,21 @@ The Worker strips the key before the MCP transport sees it, forwards it to EVF o
 
 ### OAuth 2.1 (Claude connector directory, ChatGPT apps)
 
-The Worker is its own authorization server. The main site has accounts and API keys and no OAuth provider, and this repo cannot change that app, so the consent page asks the user to paste an API key. The key is checked with `GET /api/lists` (the same call as `check_credits`), then stored with AES-256-GCM. Issued tokens are random; only their SHA-256 hashes are stored. A token is never forwarded to EmailVerifyFast.
+The Worker is the OAuth authorization server the MCP client talks to. It does not ask for an API key. ChatGPT app directory guideline 4.2b says an app must not collect API keys, so sign-in is a redirect to EmailVerifyFast.
+
+1. `GET /authorize` checks the client, redirect URI, PKCE S256 challenge, and `resource`. It stores that request in `OAuthStore` under a random state (10 minutes, single use) and redirects the browser to `GET {EVF_CONNECT_BASE}/connect/mcp?redirect_uri={PUBLIC_ORIGIN}/oauth/evf-callback&state=...`.
+2. The default `redirect_uri` is `https://mcp.emailverifyfast.com/oauth/evf-callback`. It must match the platform allowlist exactly. `state` is 1–512 printable ASCII characters.
+3. If the user is not signed in, EmailVerifyFast shows its own login (email and password, or Google) and returns to the approval screen. Only a workspace owner can approve.
+4. Allow responds `303` to `redirect_uri?code=evfc_...&state=...`. The code is single-use and expires in 120 seconds. Cancel responds `redirect_uri?error=access_denied&state=...`, and this server sends the MCP client `error=access_denied` with the client's own `state` and `iss`.
+5. `GET /oauth/evf-callback` exchanges the code with `POST {EVF_CONNECT_BASE}/api/connect/mcp/exchange`, JSON `{"code","redirect_uri"}` and header `X-Connect-Secret`. The request sends `User-Agent: EmailVerifyFast-MCP/<version>` because Cloudflare rejects an empty or default user agent (error 1010). A `200` body is `{api_key, key_id, scope:"verify", workspace_name}`. The API key is encrypted with AES-256-GCM and an OAuth authorization code is issued to the MCP client. The key is not shown to the app.
+6. A workspace that already has 10 active keys gets a page that says to remove an old API key in API access and try again. Other exchange failures get a short error page. Issued MCP tokens are random; only their SHA-256 hashes are stored. A token is never forwarded to EmailVerifyFast.
 
 | | |
 |---|---|
 | Protected resource metadata | `/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/mcp` |
 | Authorization server metadata | `/.well-known/oauth-authorization-server` (same document at `/.well-known/openid-configuration`) |
-| Authorize | `GET /authorize` — "Sign in to EmailVerifyFast" |
+| Authorize | `GET /authorize` redirects to EmailVerifyFast sign-in |
+| Connect callback | `GET /oauth/evf-callback` (browser return from EmailVerifyFast, not an MCP client endpoint) |
 | Token | `POST /token` (`authorization_code` and `refresh_token`, form body) |
 | Dynamic client registration | `POST /register` (RFC 7591) |
 | Client ID Metadata Documents | `client_id_metadata_document_supported: true` (Claude and ChatGPT published clients) |
@@ -51,12 +59,12 @@ The Worker is its own authorization server. The main site has accounts and API k
 
 State lives in one Durable Object (`OAuthStore`), not KV. Authorization codes and refresh tokens are single-use, and KV is only eventually consistent, so two exchanges of the same code could both succeed. `@cloudflare/workers-oauth-provider` was not used: it treats `/mcp` as OAuth-only and would reject API keys and unauthenticated `tools/list`.
 
-A later improvement, if the main site grows an OAuth or "create a key for this app" page, is to replace the paste-a-key form with that login. It is not required for directory sign-in.
+Exchange errors: `401` unauthorized (bad `MCP_CONNECT_SECRET`), `400` invalid_grant (unknown, expired, used, or mismatched `redirect_uri`), `409` key_limit, `503` not_configured, `422` malformed, `429` rate limited.
 
 ## Connect
 
 **Claude.ai (Settings → Connectors → Add custom connector)**
-Paste `https://mcp.emailverifyfast.com/mcp`, choose Connect, then sign in. The page asks for your EmailVerifyFast API key (https://emailverifyfast.com/api-access) and explains that verification spends credits and does not send email. Claude lists tools before sign-in and prompts again on the first tool call.
+Paste `https://mcp.emailverifyfast.com/mcp`, choose Connect, then sign in on emailverifyfast.com with your email and password or Google. A workspace owner approves the connection. Verification spends credits and does not send email. Claude lists tools before sign-in and prompts again on the first tool call.
 
 The API-key URL still works for clients that cannot do OAuth: `https://mcp.emailverifyfast.com/mcp?key=YOUR_KEY`.
 
@@ -91,7 +99,7 @@ claude mcp add --transport http emailverifyfast https://mcp.emailverifyfast.com/
 ```
 
 **ChatGPT** (developer mode or the app directory)
-MCP server URL: `https://mcp.emailverifyfast.com/mcp`, authentication: OAuth. ChatGPT discovers the authorization server, registers with DCR or its client metadata document, and opens the same sign-in page. Directory submission steps are in `docs/directory-submission.md`.
+MCP server URL: `https://mcp.emailverifyfast.com/mcp`, authentication: OAuth. ChatGPT discovers the authorization server, registers with DCR or its client metadata document, and redirects to EmailVerifyFast sign-in. Directory reviewers use a normal email and password (or Google), not an API key. Directory submission steps are in `docs/directory-submission.md`.
 
 A custom connector that cannot do OAuth can still use `https://mcp.emailverifyfast.com/mcp?key=YOUR_KEY` with authentication set to none. Prefer OAuth. The key in the URL is a password.
 
@@ -118,10 +126,12 @@ Put local values in `.dev.vars` (gitignored), then `npx wrangler dev --port 8787
 
 ```
 EVF_API_BASE=http://127.0.0.1:8788
+EVF_CONNECT_BASE=http://127.0.0.1:8788
 OAUTH_ENCRYPTION_KEY=<32-byte base64 from: openssl rand -base64 32>
+MCP_CONNECT_SECRET=<the secret the local connect exchange expects>
 ```
 
-`OAUTH_ENCRYPTION_KEY` is only needed to exercise sign-in. API-key calls work without it.
+`OAUTH_ENCRYPTION_KEY` and `MCP_CONNECT_SECRET` are only needed to exercise sign-in. API-key calls work without them. Existing OAuth tokens keep working when `MCP_CONNECT_SECRET` is absent; new sign-in does not.
 
 ## Deploy
 
@@ -133,34 +143,37 @@ Secrets (names only; never commit the values):
 
 | Name | Required | What to put |
 |---|---|---|
-| `OAUTH_ENCRYPTION_KEY` | Yes, for OAuth | 32 random bytes, base64. `openssl rand -base64 32` |
+| `MCP_CONNECT_SECRET` | Yes, for new OAuth sign-in | Shared secret sent as `X-Connect-Secret` to `POST /api/connect/mcp/exchange`. Set with `npx wrangler secret put MCP_CONNECT_SECRET`. Do not commit it. Do not rotate `OAUTH_ENCRYPTION_KEY` in the same step. |
+| `OAUTH_ENCRYPTION_KEY` | Yes, for OAuth | 32 random bytes, base64. `openssl rand -base64 32`. Already required. Leave the current value in place so existing grants stay readable. |
 | `OPENAI_APPS_CHALLENGE` | Only for the ChatGPT domain check | The exact token the OpenAI portal shows. Served as plain text at `/.well-known/openai-apps-challenge` |
 
-Optional variables, set in the dashboard or `wrangler.jsonc` when you have real values (do not invent them):
+Variables:
 
 | Name | Effect |
 |---|---|
-| `PUBLIC_ORIGIN` | Already `https://mcp.emailverifyfast.com`. Used when a request arrives as http or loopback (`wrangler dev`). Live https keeps the request host. |
-| `PRIVACY_POLICY_URL` | Consent-page privacy link. Default is this Worker's `/privacy`. |
+| `EVF_CONNECT_BASE` | Optional. Default `https://emailverifyfast.com` (also set in `wrangler.jsonc`). Browser sign-in and the code exchange use this origin. `https` only, except `http` on loopback for local dev. |
+| `PUBLIC_ORIGIN` | Already `https://mcp.emailverifyfast.com`. The platform allowlist must include exactly `https://mcp.emailverifyfast.com/oauth/evf-callback` (`PUBLIC_ORIGIN` + `/oauth/evf-callback`). Used when a request arrives as http or loopback (`wrangler dev`). Live https keeps the request host. |
+| `PRIVACY_POLICY_URL` | Sign-in error-page privacy link. Default is this Worker's `/privacy`. |
 | `SUPPORT_EMAIL` | Shown on `/privacy`. |
 
 ```bash
 openssl rand -base64 32
-# Save that value in a password manager, then:
+# Save that value in a password manager, then, only if OAUTH_ENCRYPTION_KEY is not already set:
 npx wrangler secret put OAUTH_ENCRYPTION_KEY
+npx wrangler secret put MCP_CONNECT_SECRET
 # optional, after the OpenAI portal shows a challenge:
 # npx wrangler secret put OPENAI_APPS_CHALLENGE
 npx wrangler deploy --minify
 curl -s https://mcp.emailverifyfast.com/.well-known/oauth-authorization-server
 ```
 
-`wrangler secret put` deploys a new version. Set the secret before the first OAuth deploy, or set it and deploy again. API-key traffic keeps working if the secret is missing; OAuth sign-in returns "not configured" until the secret exists.
+`wrangler secret put` deploys a new version. Set `MCP_CONNECT_SECRET` before the deploy that turns on this sign-in, or set it and deploy again. API-key traffic keeps working if either secret is missing. New OAuth sign-in returns "not configured" until both `OAUTH_ENCRYPTION_KEY` and `MCP_CONNECT_SECRET` exist. Tokens already issued keep working as long as `OAUTH_ENCRYPTION_KEY` is unchanged.
 
-Rotating `OAUTH_ENCRYPTION_KEY` makes existing OAuth grants unreadable. Users sign in again. API keys saved in clients are unaffected.
+Rotating `OAUTH_ENCRYPTION_KEY` makes existing OAuth grants unreadable. Users sign in again. API keys saved in clients are unaffected. Rotating `MCP_CONNECT_SECRET` only affects new sign-in; do it together with the matching value on emailverifyfast.com.
 
 ## Phase 2 ideas (not built)
 
-1. **OAuth sign-in** — built. The consent page takes an API key because emailverifyfast.com has no OAuth provider. A later site change could replace that paste box with a logged-in "allow this app" action that mints a dedicated key.
+1. **OAuth sign-in** — built. The browser redirects to emailverifyfast.com. The user signs in with email and password or Google, and a workspace owner approves. The platform returns a one-time code that this server exchanges for an API key. The MCP page does not collect an API key.
 2. **Balance endpoint** – add `GET /api/account` on EVF (free checks used/remaining, plan, node status) so `check_credits` can give exact numbers.
 3. **Free trial allowance** – the existing 100 lifetime account checks already work through the MCP server; optionally a "first 50 via MCP" promo flag on EVF.
 4. **emailverifyfast.com/mcp page** with "Add to Cursor" deeplink (`cursor://anysphere.cursor-deeplink/mcp/install?name=emailverifyfast&config=<base64 json>`) and Claude/ChatGPT instructions. This needs an edit to the site, so for now https://mcp.emailverifyfast.com/ is the landing page.
