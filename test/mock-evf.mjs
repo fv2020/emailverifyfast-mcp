@@ -1,10 +1,11 @@
 // Minimal mock of the EmailVerifyFast public API for local testing.
 import http from "node:http";
+import { pathToFileURL } from "node:url";
 const KEY = "evf_test_key_123";
 const jobs = new Map();
 const send = (res, code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
 const classify = (e) => e.includes("bad") ? ["invalid","mailbox_not_found","550 5.1.1 user unknown"] : e.endsWith("@catchall.test") ? ["catch_all","catch_all",""] : ["valid","mailbox_exists","250 2.1.5 OK"];
-http.createServer(async (req, res) => {
+const server = http.createServer(async (req, res) => {
   let body = ""; for await (const c of req) body += c;
   const auth = req.headers.authorization || "";
   console.log(req.method, req.url, "auth-ok=" + (auth === "Bearer " + KEY));
@@ -41,4 +42,16 @@ http.createServer(async (req, res) => {
     return send(res, 200, { items: items.slice((page - 1) * 50, page * 50), total: items.length, page, pages: Math.max(1, Math.ceil(items.length / 50)) });
   }
   send(res, 404, { detail: "Not found" });
-}).listen(8788, () => console.log("mock EVF on :8788"));
+});
+
+export function startMock(port = 0) {
+  return new Promise((resolve) => {
+    server.listen(port, "127.0.0.1", () => resolve(server));
+  });
+}
+
+const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (invokedDirectly) {
+  const port = Number(process.env.PORT || 8788);
+  server.listen(port, "127.0.0.1", () => console.log("mock EVF on :" + port));
+}

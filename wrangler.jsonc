@@ -5,7 +5,25 @@
   "compatibility_date": "2026-11-01",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
-  "vars": { "EVF_API_BASE": "https://emailverifyfast.com" },
+  "vars": {
+    "EVF_API_BASE": "https://emailverifyfast.com",
+    // Used when a request arrives as http or loopback (wrangler dev). Production https keeps the request host.
+    "PUBLIC_ORIGIN": "https://mcp.emailverifyfast.com"
+  },
   "routes": [{ "pattern": "mcp.emailverifyfast.com", "custom_domain": true }],
-  "observability": { "enabled": false }
+  // Observability stays off so Authorization headers (API keys and OAuth tokens) are not retained in Workers Logs.
+  "observability": { "enabled": false },
+  // OAuth clients, authorization codes, hashed tokens, and the encrypted API key.
+  // One Durable Object, not KV: code exchange and refresh rotation must be strongly consistent.
+  // The migration creates the class on deploy. There is no namespace id to paste.
+  // Secrets (names only; set with `wrangler secret put`, never commit values):
+  //   OAUTH_ENCRYPTION_KEY   required for OAuth. 32 random bytes, base64 (openssl rand -base64 32).
+  //   OPENAI_APPS_CHALLENGE  optional. Exact domain-verification token from the OpenAI submission portal.
+  // Optional plain vars, set in the dashboard or here when the owner has them (do not invent values):
+  //   PRIVACY_POLICY_URL     overrides the consent-page link (default is this Worker's /privacy).
+  //   SUPPORT_EMAIL          shown on /privacy.
+  "durable_objects": {
+    "bindings": [{ "name": "OAUTH_STORE", "class_name": "OAuthStore" }]
+  },
+  "migrations": [{ "tag": "v1-oauth-store", "new_sqlite_classes": ["OAuthStore"] }]
 }
