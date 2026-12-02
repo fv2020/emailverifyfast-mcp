@@ -7,7 +7,11 @@
   "workers_dev": true,
   "vars": {
     "EVF_API_BASE": "https://emailverifyfast.com",
+    // Browser sign-in (GET /connect/mcp) and the server-side code exchange.
+    // Override only to point at another environment. The code default is the same origin.
+    "EVF_CONNECT_BASE": "https://emailverifyfast.com",
     // Used when a request arrives as http or loopback (wrangler dev). Production https keeps the request host.
+    // The platform allowlist must include exactly PUBLIC_ORIGIN + "/oauth/evf-callback".
     "PUBLIC_ORIGIN": "https://mcp.emailverifyfast.com",
     "PRIVACY_POLICY_URL": "https://emailverifyfast.com/legal",
     "SUPPORT_EMAIL": "support@emailverifyfast.com"
@@ -20,9 +24,13 @@
   // The migration creates the class on deploy. There is no namespace id to paste.
   // Secrets (names only; set with `wrangler secret put`, never commit values):
   //   OAUTH_ENCRYPTION_KEY   required for OAuth. 32 random bytes, base64 (openssl rand -base64 32).
+  //                          Do not rotate it on this deploy: existing grants would become unreadable.
+  //   MCP_CONNECT_SECRET     required for new OAuth sign-in. Sent as X-Connect-Secret to
+  //                          POST /api/connect/mcp/exchange. Existing tokens work without it.
   //   OPENAI_APPS_CHALLENGE  optional. Exact domain-verification token from the OpenAI submission portal.
   // Optional plain vars, set in the dashboard or here when the owner has them (do not invent values):
-  //   PRIVACY_POLICY_URL     overrides the consent-page link (default is this Worker's /privacy).
+  //   EVF_CONNECT_BASE       sign-in and code-exchange origin. Default https://emailverifyfast.com.
+  //   PRIVACY_POLICY_URL     overrides the sign-in privacy link (default is this Worker's /privacy).
   //   SUPPORT_EMAIL          shown on /privacy.
   "durable_objects": {
     "bindings": [{ "name": "OAUTH_STORE", "class_name": "OAuthStore" }]

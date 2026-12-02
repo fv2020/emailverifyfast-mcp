@@ -1,16 +1,67 @@
-// Minimal mock of the EmailVerifyFast public API for local testing.
+// Minimal mock of the EmailVerifyFast public API and the MCP connect exchange.
 import http from "node:http";
 import { pathToFileURL } from "node:url";
 const KEY = "evf_test_key_123";
+/** Test fixture only. The Worker test passes the same value as MCP_CONNECT_SECRET. */
+export const CONNECT_SECRET = "test-connect-secret";
+const EXPECTED_REDIRECT = "https://mcp.emailverifyfast.com/oauth/evf-callback";
 const jobs = new Map();
+const seen = new Map();
+const usedCodes = new Set();
 const send = (res, code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
+
+function handleConnect(req, res, body, url) {
+  if (req.method === "GET" && url.pathname === "/connect/mcp") {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end("<!doctype html><title>Sign in with EmailVerifyFast</title><p>Sign in</p>");
+    return true;
+  }
+  if (req.method === "GET" && url.pathname === "/api/connect/mcp/seen") {
+    const code = url.searchParams.get("code") || "";
+    return send(res, 200, seen.get(code) || { found: false }), true;
+  }
+  if (req.method !== "POST" || url.pathname !== "/api/connect/mcp/exchange") return false;
+  const ua = req.headers["user-agent"] || "";
+  const secret = req.headers["x-connect-secret"] || "";
+  let parsed = null;
+  try { parsed = JSON.parse(body); } catch { parsed = null; }
+  const code = parsed && typeof parsed.code === "string" ? parsed.code : "";
+  const redirectUri = parsed && typeof parsed.redirect_uri === "string" ? parsed.redirect_uri : "";
+  if (code) {
+    const prev = seen.get(code);
+    seen.set(code, {
+      found: true,
+      hits: (prev?.hits || 0) + 1,
+      user_agent: ua,
+      secret_ok: secret === CONNECT_SECRET,
+      redirect_uri: redirectUri,
+      content_type: req.headers["content-type"] || "",
+    });
+  }
+  if (!ua.startsWith("EmailVerifyFast-MCP/")) return send(res, 403, { error: "1010" }), true;
+  if (secret !== CONNECT_SECRET) return send(res, 401, { error: "unauthorized" }), true;
+  if (!parsed || typeof parsed !== "object") return send(res, 422, { error: "malformed" }), true;
+  if (code === "evfc_unauthor") return send(res, 401, { error: "unauthorized" }), true;
+  if (code === "evfc_keylimit") return send(res, 409, { error: "key_limit" }), true;
+  if (code === "evfc_downconf") return send(res, 503, { error: "not_configured" }), true;
+  if (code === "evfc_ratelimit") return send(res, 429, { error: "rate_limited" }), true;
+  if (code === "evfc_badgrant") return send(res, 400, { error: "invalid_grant" }), true;
+  if (code === "evfc_malformed") return send(res, 422, { error: "malformed" }), true;
+  if (!code.startsWith("evfc_") || redirectUri !== EXPECTED_REDIRECT || usedCodes.has(code)) {
+    return send(res, 400, { error: "invalid_grant" }), true;
+  }
+  usedCodes.add(code);
+  send(res, 200, { api_key: KEY, key_id: "key_test_1", scope: "verify", workspace_name: "Test Workspace" });
+  return true;
+}
 const classify = (e) => e.includes("bad") ? ["invalid","mailbox_not_found","550 5.1.1 user unknown"] : e.endsWith("@catchall.test") ? ["catch_all","catch_all",""] : ["valid","mailbox_exists","250 2.1.5 OK"];
 const server = http.createServer(async (req, res) => {
   let body = ""; for await (const c of req) body += c;
+  const u = new URL(req.url, "http://x");
+  if (handleConnect(req, res, body, u)) return;
   const auth = req.headers.authorization || "";
   console.log(req.method, req.url, "auth-ok=" + (auth === "Bearer " + KEY));
   if (auth !== "Bearer " + KEY) return send(res, 401, { detail: "Invalid or revoked API key." });
-  const u = new URL(req.url, "http://x");
   if (req.method === "POST" && u.pathname === "/api/verify") {
     const { email } = JSON.parse(body); const id = crypto.randomUUID();
     jobs.set(id, { id, name: email, status: "queued", emails: [email], created: Date.now() });

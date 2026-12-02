@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
 import { after, before, test } from "node:test";
 import { unstable_dev } from "wrangler";
-import { startMock } from "./mock-evf.mjs";
+import { CONNECT_SECRET, startMock } from "./mock-evf.mjs";
 
 const ENC = Buffer.alloc(32, 7).toString("base64");
 const KEY = "evf_test_key_123";
@@ -11,10 +11,12 @@ let worker;
 let mock;
 let base;
 let origin;
+let mockBase;
 
 before(async () => {
   mock = await startMock(0);
   const evfPort = mock.address().port;
+  mockBase = `http://127.0.0.1:${evfPort}`;
   worker = await unstable_dev("src/index.ts", {
     config: "wrangler.jsonc",
     local: true,
@@ -23,8 +25,10 @@ before(async () => {
     logLevel: "error",
     ip: "127.0.0.1",
     vars: {
-      EVF_API_BASE: `http://127.0.0.1:${evfPort}`,
+      EVF_API_BASE: mockBase,
+      EVF_CONNECT_BASE: mockBase,
       OAUTH_ENCRYPTION_KEY: ENC,
+      MCP_CONNECT_SECRET: CONNECT_SECRET,
       PUBLIC_ORIGIN: "https://mcp.emailverifyfast.com",
     },
     experimental: { disableExperimentalWarning: true, forceLocal: true },
@@ -70,11 +74,6 @@ async function rpc(path, method, params, headers = {}) {
   return { res, body, text };
 }
 
-function cookieHeader(res) {
-  const list = typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : [res.headers.get("set-cookie")].filter(Boolean);
-  return list.map((c) => c.split(";")[0]).join("; ");
-}
-
 async function registerClient(redirects, extra = {}) {
   const res = await fetch(base + "/register", {
     method: "POST",
@@ -105,22 +104,34 @@ async function authorizePage(clientId, redirectUri, opts = {}) {
   url.searchParams.set("scope", "verify offline_access");
   url.searchParams.set("resource", origin + "/mcp");
   const res = await fetch(url, { redirect: "manual" });
-  return { res, html: await res.text(), cookie: cookieHeader(res), verifier, challenge };
+  return { res, html: await res.text(), verifier, challenge };
 }
 
-function hidden(html, name) {
-  const match = html.match(new RegExp(`name="${name}" value="([^"]+)"`));
-  assert.ok(match, `missing hidden field ${name}`);
-  return match[1];
+async function beginSignIn(clientId, redirectUri, opts = {}) {
+  const started = await authorizePage(clientId, redirectUri, opts);
+  assert.equal(started.res.status, 302, started.html.slice(0, 400));
+  const loc = new URL(started.res.headers.get("location"));
+  assert.equal(loc.origin, new URL(mockBase).origin);
+  assert.equal(loc.pathname, "/connect/mcp");
+  assert.equal(loc.searchParams.get("redirect_uri"), origin + "/oauth/evf-callback");
+  const state = loc.searchParams.get("state");
+  assert.ok(state);
+  assert.match(state, /^[\x20-\x7E]{1,512}$/);
+  assert.equal(loc.searchParams.get("api_key"), null);
+  assert.doesNotMatch(started.html, /name="api_key"|type="password"/);
+  return { ...started, state, loc };
 }
 
-async function postConsent(page, fields) {
-  return fetch(base + "/authorize", {
-    method: "POST",
-    redirect: "manual",
-    headers: { "content-type": "application/x-www-form-urlencoded", cookie: page.cookie },
-    body: new URLSearchParams({ txn: hidden(page.html, "txn"), csrf: hidden(page.html, "csrf"), ...fields }),
-  });
+async function callback(params) {
+  const url = new URL(base + "/oauth/evf-callback");
+  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+  const res = await fetch(url, { redirect: "manual" });
+  return { res, text: await res.text() };
+}
+
+async function seen(code) {
+  const res = await fetch(mockBase + "/api/connect/mcp/seen?code=" + encodeURIComponent(code));
+  return res.json();
 }
 
 async function exchange(clientId, redirectUri, code, verifier, secret) {
@@ -187,65 +198,73 @@ test("dynamic client registration rejects non-loopback http redirects", async ()
   assert.equal(body.error, "invalid_client_metadata");
 });
 
-test("consent page explains access, and denial returns iss", async () => {
+test("authorize redirects to EmailVerifyFast sign-in, and cancel returns iss", async () => {
   const redirect = "https://claude.example/callback";
   const client = await registerClient([redirect], { client_name: '"><script>alert(1)</script>' });
-  const page = await authorizePage(client.client_id, redirect);
-  assert.equal(page.res.status, 200);
-  assert.match(page.html, /Sign in to EmailVerifyFast/);
-  assert.match(page.html, /claude\.example/);
-  assert.match(page.html, /No email is sent/);
-  assert.match(page.html, /emailverifyfast\.com\/api-access/);
-  assert.match(page.html, /Privacy notice/);
-  assert.doesNotMatch(page.html, /<script>alert/);
-  assert.match(page.html, /&lt;script&gt;/);
-  const denied = await postConsent(page, { action: "deny" });
-  assert.equal(denied.status, 302);
-  const loc = new URL(denied.headers.get("location"));
+  const started = await beginSignIn(client.client_id, redirect);
+  assert.doesNotMatch(started.loc.toString(), /[<>]|api_key|script/);
+  assert.equal(started.loc.searchParams.get("redirect_uri"), "https://mcp.emailverifyfast.com/oauth/evf-callback");
+  const denied = await callback({
+    error: "access_denied",
+    state: started.state,
+    redirect_uri: "https://evil.example/steal",
+    code: "evfc_should_not_exchange",
+  });
+  assert.equal(denied.res.status, 302);
+  const loc = new URL(denied.res.headers.get("location"));
+  assert.equal(loc.origin + loc.pathname, redirect);
   assert.equal(loc.searchParams.get("error"), "access_denied");
   assert.equal(loc.searchParams.get("iss"), origin);
   assert.equal(loc.searchParams.get("state"), "state-1");
   assert.equal(loc.searchParams.get("code"), null);
+  assert.equal((await seen("evfc_should_not_exchange")).found, false);
+  const again = await callback({ error: "access_denied", state: started.state });
+  assert.equal(again.res.status, 400);
+  assert.equal(again.res.headers.get("location"), null);
+  assert.match(again.text, /Start the connection again/);
 });
 
 test("PKCE S256 authorization code, refresh rotation, and reuse revocation", async () => {
   const redirect = "http://127.0.0.1/callback";
   const client = await registerClient([redirect, "http://localhost/callback"]);
   const ported = "http://127.0.0.1:4545/callback";
-  const page = await authorizePage(client.client_id, ported);
-  assert.equal(page.res.status, 200, page.html.slice(0, 200));
-  assert.match(page.html, /your own computer/);
-  const badKey = await postConsent(page, { action: "allow", api_key: "not-a-real-key" });
-  assert.equal(badKey.status, 400);
-  const badHtml = await badKey.text();
-  assert.match(badHtml, /rejected that API key/);
-  const allowed = await fetch(base + "/authorize", {
-    method: "POST",
-    redirect: "manual",
-    headers: { "content-type": "application/x-www-form-urlencoded", cookie: page.cookie },
-    body: new URLSearchParams({
-      txn: hidden(badHtml, "txn"),
-      csrf: hidden(badHtml, "csrf"),
-      action: "allow",
-      api_key: KEY,
-    }),
-  });
-  assert.equal(allowed.status, 302, await allowed.text());
-  const loc = new URL(allowed.headers.get("location"));
+  const expired = await beginSignIn(client.client_id, ported);
+  const bad = await callback({ code: "evfc_badgrant", state: expired.state });
+  assert.equal(bad.res.status, 400);
+  assert.equal(bad.res.headers.get("location"), null);
+  assert.match(bad.text, /expired or was already used/);
+  assert.doesNotMatch(bad.text, /name="api_key"|type="password"/);
+
+  const started = await beginSignIn(client.client_id, ported);
+  const connectCode = "evfc_ok_" + started.state.slice(0, 16);
+  const allowed = await callback({ code: connectCode, state: started.state });
+  assert.equal(allowed.res.status, 302, allowed.text);
+  const loc = new URL(allowed.res.headers.get("location"));
   assert.equal(loc.origin + loc.pathname, "http://127.0.0.1:4545/callback");
   assert.equal(loc.searchParams.get("iss"), origin);
   assert.equal(loc.searchParams.get("state"), "state-1");
   const code = loc.searchParams.get("code");
   assert.ok(code);
+  const exchangeSeen = await seen(connectCode);
+  assert.equal(exchangeSeen.secret_ok, true);
+  assert.equal(exchangeSeen.redirect_uri, origin + "/oauth/evf-callback");
+  assert.match(exchangeSeen.user_agent, /^EmailVerifyFast-MCP\/\d/);
+  assert.match(exchangeSeen.content_type, /application\/json/);
+
+  const replay = await callback({ code: connectCode, state: started.state });
+  assert.equal(replay.res.status, 400);
+  assert.equal(replay.res.headers.get("location"), null);
+  assert.equal((await seen(connectCode)).hits, 1);
 
   const wrong = await exchange(client.client_id, ported, code, "b".repeat(64));
   assert.equal(wrong.res.status, 400);
   assert.equal(wrong.body.error, "invalid_grant");
 
-  const page2 = await authorizePage(client.client_id, ported);
-  const ok = await postConsent(page2, { action: "allow", api_key: KEY });
-  const code2 = new URL(ok.headers.get("location")).searchParams.get("code");
-  const first = await exchange(client.client_id, ported, code2, page2.verifier);
+  const started2 = await beginSignIn(client.client_id, ported);
+  const connectCode2 = "evfc_ok2_" + started2.state.slice(0, 16);
+  const ok = await callback({ code: connectCode2, state: started2.state });
+  const code2 = new URL(ok.res.headers.get("location")).searchParams.get("code");
+  const first = await exchange(client.client_id, ported, code2, started2.verifier);
   assert.equal(first.res.status, 200, JSON.stringify(first.body));
   assert.equal(first.body.token_type, "Bearer");
   assert.ok(first.body.access_token.startsWith("evfmcp_at_"));
@@ -304,21 +323,95 @@ test("PKCE S256 authorization code, refresh rotation, and reuse revocation", asy
   });
   assert.equal((await afterReuse.json()).error, "invalid_grant");
 
-  const replay = await exchange(client.client_id, ported, code2, page2.verifier);
-  assert.equal(replay.body.error, "invalid_grant");
+  const replayCode = await exchange(client.client_id, ported, code2, started2.verifier);
+  assert.equal(replayCode.body.error, "invalid_grant");
 });
 
 test("confidential client must present its secret", async () => {
   const redirect = "https://chatgpt.example/callback";
   const client = await registerClient([redirect], { token_endpoint_auth_method: "client_secret_post" });
   assert.ok(client.client_secret);
-  const page = await authorizePage(client.client_id, redirect);
-  const allowed = await postConsent(page, { action: "allow", api_key: KEY });
-  const code = new URL(allowed.headers.get("location")).searchParams.get("code");
-  const missing = await exchange(client.client_id, redirect, code, page.verifier);
+  const started = await beginSignIn(client.client_id, redirect);
+  const connectCode = "evfc_conf_" + started.state.slice(0, 16);
+  const allowed = await callback({ code: connectCode, state: started.state });
+  const code = new URL(allowed.res.headers.get("location")).searchParams.get("code");
+  const missing = await exchange(client.client_id, redirect, code, started.verifier);
   assert.equal(missing.body.error, "invalid_client");
-  const authed = await exchange(client.client_id, redirect, code, page.verifier, client.client_secret);
+  const authed = await exchange(client.client_id, redirect, code, started.verifier, client.client_secret);
   assert.equal(authed.res.status, 200, JSON.stringify(authed.body));
+});
+
+test("connect exchange failures render friendly pages and a pasted API key is refused", async () => {
+  const redirect = "https://reviewer.example/callback";
+  const client = await registerClient([redirect]);
+  const cases = [
+    ["evfc_keylimit", 409, /remove an old API key in API access and try again/i],
+    ["evfc_badgrant", 400, /expired or was already used/],
+    ["evfc_unauthor", 503, /not configured/i],
+    ["evfc_downconf", 503, /temporarily unavailable/],
+    ["evfc_malformed", 400, /could not complete sign-in/],
+    ["evfc_ratelimit", 429, /Too many sign-in attempts/],
+  ];
+  for (const [code, status, pattern] of cases) {
+    const started = await beginSignIn(client.client_id, redirect, { state: "err-" + code });
+    const result = await callback({ code, state: started.state });
+    assert.equal(result.res.status, status, code + " " + result.text.slice(0, 200));
+    assert.equal(result.res.headers.get("location"), null, code);
+    assert.match(result.text, pattern, code);
+    assert.doesNotMatch(result.text, /name="api_key"|type="password"/, code);
+    assert.match(result.text, /Privacy notice/);
+  }
+  const started = await beginSignIn(client.client_id, redirect, { state: "short-code" });
+  const short = await callback({ code: "evfc_x", state: started.state });
+  assert.equal(short.res.status, 400);
+  assert.match(short.text, /not valid/);
+  assert.equal((await seen("evfc_x")).found, false);
+
+  const unknown = await callback({ code: "evfc_ok_not_issued_state", state: "missing-state-value" });
+  assert.equal(unknown.res.status, 400);
+  assert.match(unknown.text, /Start the connection again/);
+  assert.equal(unknown.res.headers.get("location"), null);
+  assert.equal((await seen("evfc_ok_not_issued_state")).found, false);
+
+  const pasted = await fetch(base + "/authorize", {
+    method: "POST",
+    redirect: "manual",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      response_type: "code",
+      client_id: client.client_id,
+      redirect_uri: redirect,
+      code_challenge: started.challenge,
+      code_challenge_method: "S256",
+      state: "paste",
+      api_key: KEY,
+      action: "allow",
+    }),
+  });
+  const pastedText = await pasted.text();
+  assert.equal(pasted.status, 400);
+  assert.equal(pasted.headers.get("location"), null);
+  assert.match(pastedText, /sign in with EmailVerifyFast/i);
+  assert.doesNotMatch(pastedText, /name="api_key"|evfmcp_ac_/);
+
+  const posted = await fetch(base + "/authorize", {
+    method: "POST",
+    redirect: "manual",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      response_type: "code",
+      client_id: client.client_id,
+      redirect_uri: redirect,
+      code_challenge: started.challenge,
+      code_challenge_method: "S256",
+      state: "post-state",
+      resource: origin + "/mcp",
+    }),
+  });
+  assert.equal(posted.status, 302, await posted.text());
+  const loc = new URL(posted.headers.get("location"));
+  assert.equal(loc.pathname, "/connect/mcp");
+  assert.equal(loc.searchParams.get("redirect_uri"), origin + "/oauth/evf-callback");
 });
 
 test("published client ids that are not public https documents are refused before any fetch", async () => {
@@ -401,10 +494,14 @@ test("legacy API key paths still call EmailVerifyFast", async () => {
 test("landing page, privacy notice, and health stay available", async () => {
   const home = await (await fetch(base + "/")).text();
   assert.match(home, /Sign in \(Claude, ChatGPT\)/);
+  assert.match(home, /email and password, or Google/);
+  assert.match(home, /No API key is pasted/);
   assert.match(home, /Authorization: Bearer YOUR_KEY/);
   const privacy = await (await fetch(base + "/privacy")).text();
   assert.match(privacy, /does not send email/i);
   assert.match(privacy, /AES-256-GCM/);
+  assert.match(privacy, /email and password, or Google/);
+  assert.doesNotMatch(privacy, /paste a key/i);
   const health = await (await fetch(base + "/health")).json();
   assert.equal(health.ok, true);
   assert.equal(health.version, "1.1.0");

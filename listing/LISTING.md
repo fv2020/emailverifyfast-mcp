@@ -14,7 +14,7 @@
   - 400×400 PNG for upload: `listing/icon-400.png`
 - **Category:** Marketing / Sales & CRM / Data validation (pick "Communication" or "Marketing" where those are the only options)
 - **Tags:** email verification, email validation, email checker, bounce reduction, deliverability, cold email, lead generation, list cleaning, catch-all detection, SMTP check
-- **Auth:** OAuth 2.1 for the Claude connector directory and the ChatGPT app directory (the sign-in page asks for an EmailVerifyFast API key; see `docs/directory-submission.md`). Other clients can still send a key as `Authorization: Bearer YOUR_KEY`, `X-API-Key`, or `?key=YOUR_KEY`. Create a key at emailverifyfast.com (sign up, then go to API access).
+- **Auth:** OAuth 2.1 for the Claude connector directory and the ChatGPT app directory. The user signs in on emailverifyfast.com with email and password, or Google. A workspace owner approves. The assistant does not collect an API key (see `docs/directory-submission.md`). Other clients can still send a key as `Authorization: Bearer YOUR_KEY`, `X-API-Key`, or `?key=YOUR_KEY`. Create a key at emailverifyfast.com (sign up, then go to API access).
 - **Pricing note:** a free account includes 100 checks (once); paid plans run on a dedicated verification node.
 
 ## Short description (≤100 chars)
@@ -34,7 +34,7 @@ Tools:
 - `get_results`: progress and paged results for a job, filterable by status.
 - `check_credits`: confirm your key works and see recent usage.
 
-Remote server over Streamable HTTP. Nothing to install. Bring your own EmailVerifyFast API key (free account available at https://emailverifyfast.com).
+Remote server over Streamable HTTP. Nothing to install. Sign in with an EmailVerifyFast account (free account available at https://emailverifyfast.com). Claude and ChatGPT use that login. Cursor and other clients can still send an API key.
 
 ## Example prompts
 - "Verify jane@acme.com"
@@ -50,7 +50,7 @@ Claude Code:
 ```bash
 claude mcp add --transport http emailverifyfast https://mcp.emailverifyfast.com/mcp --header "Authorization: Bearer YOUR_KEY"
 ```
-Claude.ai / ChatGPT custom connector URL: `https://mcp.emailverifyfast.com/mcp?key=YOUR_KEY`
+Claude.ai / ChatGPT directory and custom connector URL: `https://mcp.emailverifyfast.com/mcp` (OAuth; sign in on emailverifyfast.com). Clients that cannot do OAuth can still use `https://mcp.emailverifyfast.com/mcp?key=YOUR_KEY`.
 
 Cursor one-click install deeplink (no key; the user adds the header afterwards):
 `cursor://anysphere.cursor-deeplink/mcp/install?name=emailverifyfast&config=eyJ1cmwiOiJodHRwczovL21jcC5lbWFpbHZlcmlmeWZhc3QuY29tL21jcCJ9`
