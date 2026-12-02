@@ -14,7 +14,7 @@
   - 400×400 PNG for upload: `listing/icon-400.png`
 - **Category:** Marketing / Sales & CRM / Data validation (pick "Communication" or "Marketing" where those are the only options)
 - **Tags:** email verification, email validation, email checker, bounce reduction, deliverability, cold email, lead generation, list cleaning, catch-all detection, SMTP check
-- **Auth:** API key. Bring your own EmailVerifyFast API key; get one at emailverifyfast.com (sign up, then go to API access). Send it as `Authorization: Bearer YOUR_KEY`, or append `?key=YOUR_KEY` to the URL in clients that only accept a URL.
+- **Auth:** OAuth 2.1 for the Claude connector directory and the ChatGPT app directory (the sign-in page asks for an EmailVerifyFast API key; see `docs/directory-submission.md`). Other clients can still send a key as `Authorization: Bearer YOUR_KEY`, `X-API-Key`, or `?key=YOUR_KEY`. Create a key at emailverifyfast.com (sign up, then go to API access).
 - **Pricing note:** a free account includes 100 checks (once); paid plans run on a dedicated verification node.
 
 ## Short description (≤100 chars)
@@ -63,4 +63,4 @@ Cursor one-click install deeplink (no key; the user adds the header afterwards):
 - **mcp.so:** https://mcp.so/submit has a required "Repository URL" field and a sign-in. Choose the free (reviewed) option, not the $39 paid one. This needs a public GitHub repo, or try the website URL.
 - **mcpservers.org:** https://mcpservers.org/submit. Fields: name, category, short description, link (website OK: https://mcp.emailverifyfast.com/), registry name, a "remote" checkbox, contact email, and plan. Choose Free (about 2-week review).
 - **Cursor directory:** cursor.directory blocks automated fetches (429). It needs a browser and sign-in; reportedly it wants a GitHub repo.
-- **Anthropic Connectors Directory:** claude.ai/directory/manage. Needs a paid Claude plan, a privacy policy URL, a support contact and reviewer test instructions. In practice it needs OAuth for user-account tools.
+- **Anthropic Connectors Directory and ChatGPT apps:** OAuth is implemented. Submission checklist, listing copy, and reviewer cases are in `docs/directory-submission.md`. The owner still has to supply a support contact, confirm the privacy notice, record a demo, and provide a test account.

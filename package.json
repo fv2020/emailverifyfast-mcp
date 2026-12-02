@@ -1,10 +1,11 @@
 {
   "name": "emailverifyfast-mcp",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Hosted MCP server for EmailVerifyFast email verification (Cloudflare Worker)",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy --minify"
+    "deploy": "wrangler deploy --minify",
+    "test": "node --test --test-concurrency=1 test/server.test.mjs"
   },
   "keywords": [],
   "author": "",
