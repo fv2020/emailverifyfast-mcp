@@ -8,7 +8,9 @@
   "vars": {
     "EVF_API_BASE": "https://emailverifyfast.com",
     // Used when a request arrives as http or loopback (wrangler dev). Production https keeps the request host.
-    "PUBLIC_ORIGIN": "https://mcp.emailverifyfast.com"
+    "PUBLIC_ORIGIN": "https://mcp.emailverifyfast.com",
+    "PRIVACY_POLICY_URL": "https://emailverifyfast.com/legal",
+    "SUPPORT_EMAIL": "support@emailverifyfast.com"
   },
   "routes": [{ "pattern": "mcp.emailverifyfast.com", "custom_domain": true }],
   // Observability stays off so Authorization headers (API keys and OAuth tokens) are not retained in Workers Logs.

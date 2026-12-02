@@ -27,7 +27,7 @@ Checked while building this: `https://emailverifyfast.com/privacy` returned 404 
 | Sign-in page | `GET /authorize`. Title "Sign in to EmailVerifyFast". User pastes an API key (the main site has accounts and keys, and no OAuth provider). The key is checked the same way as `check_credits`. The page names the redirect host, says what access is granted, says no email is sent, and links to API access and the privacy notice. |
 | Tool annotations | Every tool has `title`, `readOnlyHint`, `destructiveHint`, and `openWorldHint`. `verify_email` and `verify_list` are not read-only (they spend credits and create a job) and are not destructive (they do not delete data or send mail). They are open-world because the mailbox check contacts the recipient's mail server. `get_results` and `check_credits` are read-only and not open-world. Names are under 64 characters. |
 | Docs URL | https://mcp.emailverifyfast.com/ (this repo's README is the source) |
-| Privacy notice URL that resolves | https://mcp.emailverifyfast.com/privacy |
+| Privacy notice URL that resolves | https://emailverifyfast.com/legal (the Worker's own `/privacy` also resolves and is a fallback) |
 | Icon | `listing/icon-400.png` (400×400) and https://emailverifyfast.com/assets/favicon.svg |
 | Tests | `npm test` covers discovery, DCR, PKCE code + token + refresh, an OAuth tool call, and the API-key paths |
 | No KV namespace | OAuth state is the `OAuthStore` Durable Object created by migration `v1-oauth-store` |
@@ -40,7 +40,7 @@ Submit at https://claude.ai/directory/manage as an MCP connector. Use the univer
 |---|---|
 | Connection | Paste `https://mcp.emailverifyfast.com/mcp`. One URL for every user. |
 | Tools | Synced from the server. Read-only: `get_results`, `check_credits`. Write (not destructive): `verify_email`, `verify_list`. |
-| Listing | Copy below. Docs: `https://mcp.emailverifyfast.com/`. Privacy: `https://mcp.emailverifyfast.com/privacy` until a company policy exists, then set `PRIVACY_POLICY_URL` and redeploy if you want the consent page to match. Support contact: **you must supply an email you will answer.** Icon: `listing/icon-400.png`. |
+| Listing | Copy below. Docs: `https://mcp.emailverifyfast.com/`. Privacy: `https://emailverifyfast.com/legal` (also the consent-page link via `PRIVACY_POLICY_URL`). Support contact: `support@emailverifyfast.com`. Icon: `listing/icon-400.png`. |
 | Use cases | Clean an opted-in contact list in chat. Separate confirmed addresses from ones that need a human to review. Does not send mail. |
 | Authentication | **Required when the server asks** (lazy auth). Methods: OAuth with DCR and CIMD. You do not need to give Anthropic a client secret; Claude registers itself or uses its published client document. Redirect it must be allowed: `https://claude.ai/api/mcp/auth_callback`, plus loopback `http://localhost/callback` and `http://127.0.0.1/callback` on any port (already accepted). |
 | Data handling | The underlying API is EmailVerifyFast's own API. The server does not handle health data or sponsored content. It does not use `ui/open-link`, so no allowed-link list. |
@@ -105,8 +105,8 @@ Use a dedicated test account. Put a handful of opted-in sample addresses on it, 
 
 - [ ] Deploy (commands in the README). Set secret `OAUTH_ENCRYPTION_KEY`. Do not commit it.
 - [ ] Sign in once on the production URL from Claude (custom connector) and from ChatGPT before submitting.
-- [ ] Support email you will actually answer, for both portals and for `SUPPORT_EMAIL` on `/privacy`.
-- [ ] Read `/privacy`. Add the legal entity name if counsel wants it. `https://emailverifyfast.com/privacy` was a 404 on 2 Dec 2026; publish a company policy or keep the Worker notice and say so in the portal.
+- [x] Support email: `support@emailverifyfast.com` (set as `SUPPORT_EMAIL`). Confirm someone answers it before submitting.
+- [ ] `https://emailverifyfast.com/legal` does not yet mention the MCP connector, OAuth tokens or the stored encrypted API key. Add the paragraph in `docs/privacy-addendum.md` before submitting (directories review the policy text).
 - [ ] Icon upload: `listing/icon-400.png`.
 - [ ] Demo video of the positive cases, and a URL the reviewer can open.
 - [ ] Test EmailVerifyFast account: API key, sample opted-in addresses, credits, no MFA or email code. Put the login instructions in the portal, not in this repo.
